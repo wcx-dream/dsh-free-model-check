@@ -986,40 +986,62 @@ window.__ModuleLoader__.load({
         return remote || null
       }
 
-      function currentSessionId() {
-        try {
-          var raw = localStorage.getItem('dsh.sessions.current')
-          if (!raw) return ''
-          var parsed = JSON.parse(raw)
-          if (typeof parsed === 'string') return parsed
-          return parsed && parsed.sessionId ? String(parsed.sessionId) : ''
-        } catch (e) { return '' }
+      function currentSessionIdFromStorage() {
+        // 尝试多个可能的 key / 结构
+        var keys = ['dsh.sessions.current', 'dsh.sessions.selection', 'dsh.session.current']
+        for (var i = 0; i < keys.length; i++) {
+          try {
+            var raw = localStorage.getItem(keys[i])
+            if (!raw) continue
+            var p = JSON.parse(raw)
+            if (typeof p === 'string' && p) return p
+            if (p && typeof p === 'object') {
+              if (p.sessionId) return String(p.sessionId)
+              if (p.id) return String(p.id)
+              if (p.selected && p.selected.sessionId) return String(p.selected.sessionId)
+            }
+          } catch (e) { /* next key */ }
+        }
+        return ''
       }
 
       function switchToModel(provider, model) {
         var remote = getRemote()
-        var sessionId = currentSessionId()
         if (!remote || !remote.session || typeof remote.session.selectModel !== 'function') {
-          ui.setPhase('切换模型失败：拿不到 DSH 的 remote 服务')
-          return
-        }
-        if (!sessionId) {
-          ui.setPhase('切换模型失败：读不到当前会话')
+          ui.setPhase('切换失败：拿不到 DSH remote 服务（remote=' + (remote ? 'yes' : 'no') + '）')
           return
         }
         ui.setPhase('切换模型 → ' + provider + ' / ' + model + ' …')
-        Promise.resolve(remote.session.selectModel({ sessionId: sessionId, provider: provider, model: model }))
-          .then(function (result) {
-            if (result && result.ok) {
-              ui.setPhase('✅ 已切换到 ' + provider + ' / ' + model)
-            } else {
-              var err = result && result.error
-              ui.setPhase('切换模型失败：' + (err ? ((err.code || '') + ': ' + (err.message || '')) : '未知错误'))
-            }
-          })
-          .catch(function (err2) {
-            ui.setPhase('切换模型失败：' + String((err2 && err2.message) || err2))
-          })
+        // 先取会话 id：storage → remote.session.list 最近一条
+        var cached = currentSessionIdFromStorage()
+        var resolveSession = cached
+          ? Promise.resolve(cached)
+          : Promise.resolve(remote.session.list({}))
+              .then(function (r) {
+                if (r && r.ok && r.value && Array.isArray(r.value.items) && r.value.items.length > 0) {
+                  return String(r.value.items[0].sessionId || '')
+                }
+                return ''
+              })
+              .catch(function () { return '' })
+        resolveSession.then(function (sessionId) {
+          if (!sessionId) {
+            ui.setPhase('切换失败：读不到当前会话（storage 与 session.list 都为空）')
+            return
+          }
+          return Promise.resolve(remote.session.selectModel({ sessionId: sessionId, provider: provider, model: model }))
+            .then(function (result) {
+              // selectModel 成功返回 { selected: {...} }，失败抛 RemoteError；也可能包成 {ok,value}/{ok,error}
+              if (result && (result.selected || result.ok === true || result.value)) {
+                ui.setPhase('✅ 已切换到 ' + provider + ' / ' + model)
+              } else {
+                var err = result && (result.error || result.message)
+                ui.setPhase('切换失败：' + (err ? String(err.code || err.message || err) : ('无明确结果 ' + JSON.stringify(result).slice(0, 80))))
+              }
+            })
+        }).catch(function (err2) {
+          ui.setPhase('切换失败：' + String((err2 && (err2.message || err2.code)) || err2))
+        })
       }
 
       async function start() {
