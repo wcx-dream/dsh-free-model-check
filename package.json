@@ -1,6 +1,6 @@
 {
   "name": "dsh-free-model-check",
-  "version": "0.5.0",
+  "version": "0.5.4",
   "private": true,
   "type": "module",
   "description": "免费模型可用性检测：一键真实调用每个免费模型，判断现在到底能不能用。",

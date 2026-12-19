@@ -120,16 +120,43 @@ window.__ModuleLoader__.load({
       return (d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes())
     }
 
-    /** 基础强度分：上下文 + 输出 + 推理 + 思考可关 + 小模型惩罚（不含视觉）。 */
+    /** 上下文/输出分档：避免 100 万上下文用线性除法一家独大（原来 100万/10000=100 分，其它全被压扁）。 */
+    function contextTier(cw) {
+      if (!cw || cw <= 0) return 3            // 未知 → 中位档（128k）
+      if (cw >= 1000000) return 6
+      if (cw >= 500000) return 5
+      if (cw >= 256000) return 4
+      if (cw >= 128000) return 3
+      if (cw >= 64000) return 2
+      return 1
+    }
+    function outputTier(mo) {
+      if (!mo || mo <= 0) return 3            // 未知 → 中位档（32k）
+      if (mo >= 131072) return 5
+      if (mo >= 65536) return 4
+      if (mo >= 32768) return 3
+      if (mo >= 16384) return 2
+      return 1
+    }
+    /**
+     * 基础强度分：上下文档 + 输出档 + 推理 + 思考可关 + 成本倍率 + 小模型惩罚。
+     * 未知元数据按中位档估算（不再当 0），避免渠道模型分数被压到 5 分失去参考价值。
+     */
     function baseScore(entry) {
       var s = 0
-      s += (entry.contextWindow || 0) / 10000
-      s += (entry.maxOutput || 0) / 20000
-      s += entry.reasoning ? 5 : 0
-      s += entry.canDisableThinking ? 2 : 0
+      s += contextTier(entry.contextWindow)
+      s += outputTier(entry.maxOutput)
+      s += entry.reasoning ? 3 : 0
+      s += entry.canDisableThinking ? 1.5 : 0
+      // 从 name 里解析成本倍率 x0.03：越便宜加分越多；x0.00（免费）最高；没有倍率不加分。
       var n = String(entry.name || entry.id || '').toLowerCase()
-      if (n.indexOf('1.7b') >= 0 || n.indexOf('nano') >= 0) s -= 2
-      if (n.indexOf('auto') >= 0 || n.indexOf('router') >= 0) s -= 1
+      var mult = n.match(/x(\d+(?:\.\d+)?)/)
+      if (mult) {
+        var m = parseFloat(mult[1])
+        s += m === 0 ? 2 : Math.max(0, 2 - m)   // x0→+2, x0.03→+1.97, x0.69→+1.31, x1→+1
+      }
+      if (n.indexOf('1.7b') >= 0 || n.indexOf('nano') >= 0) s -= 1.5
+      if (n.indexOf('auto') >= 0 || n.indexOf('router') >= 0) s -= 0.5
       return s
     }
 
@@ -137,9 +164,12 @@ window.__ModuleLoader__.load({
     function normalizeRow(r) {
       var vision = r.vision === true
       var reasoning = r.reasoning === true
+      var cw = Number(r.contextWindow) || 0
+      var mo = Number(r.maxOutput) || 0
+      var estimated = cw <= 0 || mo <= 0   // 元数据缺失 → 评分用中位档估算，界面标注「参数未知」
       var bs = baseScore({
-        contextWindow: r.contextWindow || 0,
-        maxOutput: r.maxOutput || 0,
+        contextWindow: cw,
+        maxOutput: mo,
         reasoning: reasoning,
         canDisableThinking: r.canDisableThinking === true,
         name: r.name,
@@ -157,10 +187,11 @@ window.__ModuleLoader__.load({
         msg: r.msg || '',
         vision: vision,
         reasoning: reasoning,
-        contextWindow: r.contextWindow || 0,
-        maxOutput: r.maxOutput || 0,
-        scoreAll: round2(bs + (vision ? 3 : 0)),
-        scoreVision: round2(bs + 3),
+        contextWindow: cw,
+        maxOutput: mo,
+        estimated: estimated,
+        scoreAll: round2(bs + (vision ? 1.5 : 0)),
+        scoreVision: round2(bs + 1.5),
         scoreText: round2(bs),
       }
     }
@@ -177,7 +208,7 @@ window.__ModuleLoader__.load({
               switchProvider: r.switchProvider || '', switchModel: r.switchModel || '',
               ok: r.ok, status: r.status, ms: r.ms, msg: r.msg,
               vision: r.vision, reasoning: r.reasoning,
-              contextWindow: r.contextWindow, maxOutput: r.maxOutput,
+              contextWindow: r.contextWindow, maxOutput: r.maxOutput, estimated: r.estimated,
             }
           }),
         }
@@ -461,11 +492,21 @@ window.__ModuleLoader__.load({
           var tags = []
           if (r.vision) tags.push('👁')
           if (r.reasoning) tags.push('🧠')
+          var extra = ''
+          if (r.provider) extra += ' <span class="ofmc-prov">' + esc(r.provider) + '</span>'
+          if (r.estimated) extra += ' <span class="ofmc-est" title="上下文/输出元数据缺失，评分按中位档估算">参数未知</span>'
+          var info = {
+            name: r.name, id: r.id, provider: r.provider || '',
+            ok: r.ok, status: r.status, ms: r.ms, msg: r.msg || '',
+            vision: !!r.vision, reasoning: !!r.reasoning,
+            estimated: !!r.estimated,
+            contextWindow: r.contextWindow || 0, maxOutput: r.maxOutput || 0,
+            score: r[board.key],
+          }
           html += '<div class="ofmc-rankrow ofmc-clickable" data-provider="' + esc(r.switchProvider || '') +
-            '" data-model="' + esc(r.switchModel || '') + '" title="点击切换到该模型">' +
+            '" data-model="' + esc(r.switchModel || '') + '" data-info="' + esc(JSON.stringify(info)) + '">' +
             '<span class="ofmc-medal">' + medal + '</span>' +
-            '<span class="ofmc-name" title="' + esc(r.id) + '">' + esc(r.name) + ' ' + tags.join('') +
-              (r.provider ? ' <span class="ofmc-prov">' + esc(r.provider) + '</span>' : '') + '</span>' +
+            '<span class="ofmc-name" title="' + esc(r.id) + '">' + esc(r.name) + ' ' + tags.join('') + extra + '</span>' +
             '<span class="ofmc-score">' + r[board.key] + '</span>' +
             '<span class="ofmc-ms">' + r.ms + 'ms</span>' +
             '</div>'
@@ -479,17 +520,57 @@ window.__ModuleLoader__.load({
       return html
     }
 
-    function renderBoards(boardsEl, results) {
+    var BOARD_TABS = [
+      { kind: 'all', label: '🏆 综合' },
+      { kind: 'vision', label: '👁 视觉' },
+      { kind: 'text', label: '📝 文字' },
+    ]
+
+    /** 悬浮信息卡内容：模型完整信息。 */
+    function tipHtml(info) {
+      var fmt = function (n) { return n ? (n >= 1000 ? (n / 1000).toFixed(n % 1000 === 0 ? 0 : 1) + 'K' : String(n)) : '—' }
+      var rows = []
+      rows.push(['名称', esc(info.name || '—')])
+      rows.push(['ID', '<span style="word-break:break-all">' + esc(info.id || '—') + '</span>'])
+      if (info.provider) rows.push(['渠道/供应商', esc(info.provider)])
+      rows.push(['状态', info.ok ? '<span style="color:#4ade80">✅ 可用</span>' : '<span style="color:#f87171">❌ 不可用</span>'])
+      rows.push(['HTTP', info.status ? String(info.status) : '—'])
+      rows.push(['响应', (info.ms || 0) + 'ms'])
+      rows.push(['能力', (info.vision ? '👁 视觉 ' : '') + (info.reasoning ? '🧠 推理' : '') + (!info.vision && !info.reasoning ? '—' : '')])
+      rows.push(['上下文', info.estimated ? fmt(info.contextWindow) + ' <span style="color:#94a3b8">(估算)</span>' : fmt(info.contextWindow)])
+      rows.push(['最大输出', info.estimated ? fmt(info.maxOutput) + ' <span style="color:#94a3b8">(估算)</span>' : fmt(info.maxOutput)])
+      rows.push(['榜单分数', esc(String(info.score || '—'))])
+      if (info.msg) rows.push(['失败原因', '<span style="color:#f87171">' + esc(info.msg) + '</span>'])
+      var html = '<div class="ofmc-tip-title">模型信息</div><div class="ofmc-tip-rows">'
+      rows.forEach(function (kv) {
+        html += '<div class="ofmc-tip-row"><span class="k">' + kv[0] + '</span><span class="v">' + kv[1] + '</span></div>'
+      })
+      html += '</div><div class="ofmc-tip-foot">点击该行切换当前会话模型</div>'
+      return html
+    }
+
+    /** 只渲染当前榜单（一个版），顶部用按钮切换，避免三榜竖排太长。 */
+    function renderBoards(boardsEl, results, st) {
       if (!boardsEl) return
       var okCount = results.filter(function (r) { return r.ok }).length
       if (okCount === 0) {
         boardsEl.innerHTML = '<div class="ofmc-board"><div class="ofmc-empty">没有可排行的模型</div></div>'
         return
       }
-      boardsEl.innerHTML =
-        boardHtml('🏆 综合榜', '全部能力', buildBoard(results, 'all')) +
-        boardHtml('👁 视觉榜', '支持看图', buildBoard(results, 'vision')) +
-        boardHtml('📝 文字榜', '纯文本', buildBoard(results, 'text'))
+      st.boardResults = results
+      var tabHtml = '<div class="ofmc-tabs">'
+      BOARD_TABS.forEach(function (t) {
+        var active = st.boardKind === t.kind
+        tabHtml += '<button type="button" class="ofmc-tab' + (active ? ' active' : '') +
+          '" data-board="' + t.kind + '">' + t.label + '</button>'
+      })
+      tabHtml += '</div>'
+      var meta = {
+        all: ['🏆 综合榜', '全部能力'],
+        vision: ['👁 视觉榜', '支持看图'],
+        text: ['📝 文字榜', '纯文本'],
+      }[st.boardKind] || ['🏆 综合榜', '全部能力']
+      boardsEl.innerHTML = tabHtml + boardHtml(meta[0], meta[1], buildBoard(results, st.boardKind))
     }
 
     // ── 渠道状态（只读 provider.status，不做真实调用）──────────────────────
@@ -542,21 +623,27 @@ window.__ModuleLoader__.load({
 
       // ── 面板 ──
       '#ofmc-panel{position:fixed;right:14px;bottom:132px;z-index:2147483601;width:440px;max-width:calc(100vw - 28px);',
-      'max-height:76vh;overflow-y:auto;border-radius:16px;border:1px solid rgba(99,102,241,.35);',
+      'height:min(76vh,720px);display:flex;flex-direction:column;overflow:hidden;',
+      'border-radius:16px;border:1px solid rgba(99,102,241,.35);',
       'background:linear-gradient(180deg,#111a2e,#0c1424);color:#e2e8f0;',
       'font:12px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;',
       'box-shadow:0 24px 64px rgba(0,0,0,.65),inset 0 1px 0 rgba(255,255,255,.04);padding:14px 14px 12px;',
       'animation:ofmc-pop .16s ease-out;}',
       '@keyframes ofmc-pop{from{opacity:0;transform:translateY(8px) scale(.98);}to{opacity:1;transform:none;}}',
-      '#ofmc-panel::-webkit-scrollbar{width:8px;}',
-      '#ofmc-panel::-webkit-scrollbar-thumb{background:#334155;border-radius:4px;}',
-      '#ofmc-panel::-webkit-scrollbar-thumb:hover{background:#475569;}',
+      // 固定头部（标题+阶段+汇总）与底部按钮，中间内容区独立滚动
+      '#ofmc-panel .ofmc-head{flex:none;}',
+      '#ofmc-panel .ofmc-scroll{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;margin:6px -4px 0;padding:0 4px;}',
+      '#ofmc-panel .ofmc-scroll::-webkit-scrollbar{width:8px;}',
+      '#ofmc-panel .ofmc-scroll::-webkit-scrollbar-thumb{background:#334155;border-radius:4px;}',
+      '#ofmc-panel .ofmc-scroll::-webkit-scrollbar-thumb:hover{background:#475569;}',
+      '#ofmc-panel .ofmc-foot{flex:none;}',
       '#ofmc-panel h4{margin:0 0 10px;font-size:13px;color:#fff;display:flex;align-items:center;gap:8px;letter-spacing:.2px;}',
-      '#ofmc-panel.ofmc-collapsed .ofmc-boards,#ofmc-panel.ofmc-collapsed .ofmc-channels,#ofmc-panel.ofmc-collapsed .ofmc-log,',
-      '#ofmc-panel.ofmc-collapsed .ofmc-sum,#ofmc-panel.ofmc-collapsed .ofmc-hint,#ofmc-panel.ofmc-collapsed .ofmc-saved{display:none;}',
+      '#ofmc-panel.ofmc-collapsed{height:auto;}',
+      '#ofmc-panel.ofmc-collapsed .ofmc-scroll,#ofmc-panel.ofmc-collapsed .ofmc-sum,',
+      '#ofmc-panel.ofmc-collapsed .ofmc-hint,#ofmc-panel.ofmc-collapsed .ofmc-saved{display:none;}',
 
       // 日志
-      '#ofmc-panel .ofmc-log{font-size:11px;color:#94a3b8;max-height:140px;overflow-y:auto;',
+      '#ofmc-panel .ofmc-log{font-size:11px;color:#94a3b8;',
       'border-top:1px solid rgba(51,65,85,.7);border-bottom:1px solid rgba(51,65,85,.7);margin:8px 0;padding:6px 0;}',
       '#ofmc-panel .ofmc-row{padding:3px 4px;display:flex;justify-content:space-between;gap:8px;border-radius:6px;transition:background .12s ease;}',
       '#ofmc-panel .ofmc-row:hover{background:rgba(51,65,85,.35);}',
@@ -586,7 +673,17 @@ window.__ModuleLoader__.load({
 
       // 榜单
       '#ofmc-panel .ofmc-boards{margin-top:8px;}',
-      '#ofmc-panel .ofmc-board{border:1px solid rgba(51,65,85,.8);border-radius:12px;padding:8px 10px;margin-top:8px;',
+      // 榜单切换 tab（一次只显示一个榜，替代三榜竖排）
+      '#ofmc-panel .ofmc-tabs{display:flex;gap:6px;margin-bottom:8px;}',
+      '#ofmc-panel .ofmc-tab{flex:1;padding:6px 4px;border-radius:8px;border:1px solid #334155;',
+      'background:#162033;color:#94a3b8;font:11.5px system-ui,sans-serif;cursor:pointer;white-space:nowrap;',
+      'transition:background .15s ease,color .15s ease,border-color .15s ease,transform .1s ease;',
+      '-webkit-tap-highlight-color:transparent;touch-action:manipulation;user-select:none;}',
+      '#ofmc-panel .ofmc-tab:hover{background:#22304a;color:#e2e8f0;}',
+      '#ofmc-panel .ofmc-tab:active{transform:scale(.97);}',
+      '#ofmc-panel .ofmc-tab.active{background:linear-gradient(135deg,#4f46e5,#4338ca);border-color:#818cf8;color:#fff;',
+      'box-shadow:0 2px 10px rgba(79,70,229,.4);}',
+      '#ofmc-panel .ofmc-board{border:1px solid rgba(51,65,85,.8);border-radius:12px;padding:8px 10px;margin-top:0;',
       'background:linear-gradient(180deg,rgba(15,23,42,.95),rgba(9,14,26,.95));}',
       '#ofmc-panel .ofmc-board h5{margin:0 0 6px;font-size:12px;color:#f8fafc;display:flex;align-items:baseline;gap:6px;flex-wrap:wrap;}',
       '#ofmc-panel .ofmc-sub{font-size:10px;color:#64748b;font-weight:400;}',
@@ -601,6 +698,8 @@ window.__ModuleLoader__.load({
       '#ofmc-panel .ofmc-name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e2e8f0;}',
       '#ofmc-panel .ofmc-prov{display:inline-block;margin-left:4px;padding:0 5px;border-radius:999px;',
       'background:rgba(99,102,241,.16);border:1px solid rgba(99,102,241,.35);color:#a5b4fc;font-size:9.5px;line-height:1.6;vertical-align:1px;}',
+      '#ofmc-panel .ofmc-est{display:inline-block;margin-left:4px;padding:0 5px;border-radius:999px;',
+      'background:rgba(148,163,184,.12);border:1px solid rgba(148,163,184,.3);color:#94a3b8;font-size:9px;line-height:1.6;vertical-align:1px;}',
       '#ofmc-panel .ofmc-score{flex:none;color:#a5b4fc;font-variant-numeric:tabular-nums;}',
       '#ofmc-panel .ofmc-ms{flex:none;color:#64748b;width:52px;text-align:right;font-variant-numeric:tabular-nums;}',
       '#ofmc-panel .ofmc-empty{color:#64748b;font-size:10.5px;padding:3px 0;}',
@@ -614,6 +713,20 @@ window.__ModuleLoader__.load({
       '#ofmc-panel .ofmc-chanstate.on{color:#4ade80;}',
       '#ofmc-panel .ofmc-chanstate.off{color:#f87171;}',
       '#ofmc-panel .ofmc-chanmeta{flex:1;color:#64748b;text-align:right;font-variant-numeric:tabular-nums;}',
+
+      // 悬浮信息卡（在 body 上，显示在面板左侧）
+      '.ofmc-tip{position:fixed;z-index:2147483602;width:270px;max-width:calc(100vw - 24px);',
+      'border-radius:12px;border:1px solid rgba(99,102,241,.4);background:linear-gradient(180deg,#111a2e,#0a1220);',
+      'color:#e2e8f0;font:11px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;',
+      'box-shadow:0 16px 48px rgba(0,0,0,.7);padding:10px 12px;pointer-events:none;}',
+      '.ofmc-tip-title{font-size:12px;color:#fff;font-weight:600;margin-bottom:6px;padding-bottom:6px;',
+      'border-bottom:1px solid rgba(99,102,241,.3);}',
+      '.ofmc-tip-rows{display:flex;flex-direction:column;gap:3px;}',
+      '.ofmc-tip-row{display:flex;gap:8px;align-items:flex-start;}',
+      '.ofmc-tip-row .k{flex:none;width:68px;color:#94a3b8;}',
+      '.ofmc-tip-row .v{flex:1;color:#e2e8f0;word-break:break-word;}',
+      '.ofmc-tip-foot{margin-top:7px;padding-top:6px;border-top:1px solid rgba(51,65,85,.7);',
+      'color:#a5b4fc;font-size:10px;}',
     ].join('')
 
     function mount(rpc, clientCtx) {
@@ -635,6 +748,7 @@ window.__ModuleLoader__.load({
         running: false,
         panel: null,
         results: [],
+        boardKind: 'all',   // 当前榜单：all / vision / text
       }
 
       var ui = {
@@ -666,7 +780,7 @@ window.__ModuleLoader__.load({
           var boards = p.querySelector('[data-boards]')
           var sum = p.querySelector('[data-sum]')
           var phase = p.querySelector('.ofmc-phase')
-          renderBoards(boards, saved.results)
+          renderBoards(boards, saved.results, state)
           var okCount = saved.results.filter(function (r) { return r.ok }).length
           if (sum) {
             sum.style.display = 'block'
@@ -682,24 +796,38 @@ window.__ModuleLoader__.load({
           panel.id = PANEL_ID
           panel.className = 'ofmc-collapsed'
           panel.innerHTML =
-            '<h4>免费模型可用性检测</h4>' +
-            '<div class="ofmc-phase">准备就绪 · 点「开始检测」真实调用每个模型</div>' +
-            '<div class="ofmc-saved" data-savednote style="display:none"></div>' +
-            '<div class="ofmc-log" data-log></div>' +
-            '<div class="ofmc-sum" data-sum style="display:none"></div>' +
-            '<div class="ofmc-boards" data-boards></div>' +
-            '<div class="ofmc-channels" data-channels></div>' +
-            '<div class="ofmc-actions">' +
-            '  <button type="button" class="primary" data-start>开始检测</button>' +
-            '  <button type="button" data-last>📋 上次榜单</button>' +
-            '  <button type="button" data-close>关闭</button>' +
+            '<div class="ofmc-head">' +
+            '  <h4>免费模型可用性检测</h4>' +
+            '  <div class="ofmc-phase">准备就绪 · 点「开始检测」真实调用每个模型</div>' +
+            '  <div class="ofmc-saved" data-savednote style="display:none"></div>' +
+            '  <div class="ofmc-sum" data-sum style="display:none"></div>' +
             '</div>' +
-            '<div class="ofmc-hint">检测通过本机插件真实调用每个模型（同源 /bench 与 channel-probe，约 8 token/个）；3 路并发、30s 超时。结果自动保存；下次打开默认收起，点「📋 上次榜单」展开。点榜单里的模型行可直接把当前会话切到那个模型。</div>'
+            '<div class="ofmc-scroll">' +
+            '  <div class="ofmc-boards" data-boards></div>' +
+            '  <div class="ofmc-channels" data-channels></div>' +
+            '  <div class="ofmc-log" data-log></div>' +
+            '</div>' +
+            '<div class="ofmc-foot">' +
+            '  <div class="ofmc-actions">' +
+            '    <button type="button" class="primary" data-start>开始检测</button>' +
+            '    <button type="button" data-last>📋 上次榜单</button>' +
+            '    <button type="button" data-close>关闭</button>' +
+            '  </div>' +
+            '  <div class="ofmc-hint">点榜单里的模型行可切换当前会话模型 · 榜单可上下滚动</div>' +
+            '</div>'
           document.body.appendChild(panel)
           state.panel = panel
 
+          // 悬浮信息卡：放 body 上，显示在面板左侧，不遮挡面板内容。
+          var tip = document.createElement('div')
+          tip.className = 'ofmc-tip'
+          tip.style.display = 'none'
+          document.body.appendChild(tip)
+          state.tip = tip
+
           panel.querySelector('[data-close]').addEventListener('click', function () {
             state.cancelled = true
+            if (state.tip) state.tip.remove()
             panel.remove()
             state.panel = null
           })
@@ -720,14 +848,55 @@ window.__ModuleLoader__.load({
               : '点「开始检测」真实调用每个模型'
           }
 
-          // 榜单行点击 → 切换 DSH 当前会话的模型（事件委托，innerHTML 重绘不影响）。
+          // [data-boards] 事件委托：切换榜单 tab / 点击模型行切模型（innerHTML 重绘不影响）。
           panel.querySelector('[data-boards]').addEventListener('click', function (ev) {
             var target = ev.target
+            // 榜单切换按钮
+            var tabEl = target && target.closest ? target.closest('.ofmc-tab') : null
+            if (tabEl) {
+              var kind = tabEl.getAttribute('data-board') || 'all'
+              if (kind === state.boardKind) return
+              state.boardKind = kind
+              if (state.boardResults) renderBoards(panel.querySelector('[data-boards]'), state.boardResults, state)
+              return
+            }
+            // 模型行 → 切换 DSH 当前会话的模型
             var rowEl = target && target.closest ? target.closest('.ofmc-clickable') : null
             if (!rowEl) return
             var provider = rowEl.getAttribute('data-provider') || ''
             var model = rowEl.getAttribute('data-model') || ''
             if (provider && model) switchToModel(provider, model)
+          })
+
+          // 悬浮模型行 → 在面板左侧显示完整信息（不遮挡面板）。
+          var boardsEl = panel.querySelector('[data-boards]')
+          boardsEl.addEventListener('mouseover', function (ev) {
+            var rowEl = ev.target && ev.target.closest ? ev.target.closest('.ofmc-clickable') : null
+            if (!rowEl || !state.tip) return
+            var raw = rowEl.getAttribute('data-info') || ''
+            var info = null
+            try { info = JSON.parse(raw) } catch (e) { info = null }
+            if (!info) return
+            state.tip.innerHTML = tipHtml(info)
+            state.tip.style.display = 'block'
+            // 定位到面板左侧，垂直对齐当前行；空间不够时显示在面板下方
+            var pr = panel.getBoundingClientRect()
+            var rr = rowEl.getBoundingClientRect()
+            var tw = state.tip.offsetWidth || 260
+            var th = state.tip.offsetHeight || 160
+            var left = pr.left - tw - 12
+            if (left < 8) left = pr.left + pr.width + 12   // 左边放不下就放右侧
+            var top = rr.top + rr.height / 2 - th / 2
+            if (top < 8) top = 8
+            if (top + th > window.innerHeight - 8) top = window.innerHeight - th - 8
+            state.tip.style.left = left + 'px'
+            state.tip.style.top = top + 'px'
+          })
+          boardsEl.addEventListener('mouseout', function (ev) {
+            if (!state.tip) return
+            var to = ev.relatedTarget
+            if (to && boardsEl.contains(to)) return
+            state.tip.style.display = 'none'
           })
           return panel
         },
@@ -777,7 +946,7 @@ window.__ModuleLoader__.load({
               : '❌ 当前没有可用的免费模型（可能配额用尽或出口受限）'
           }
 
-          renderBoards(p.querySelector('[data-boards]'), results)
+          renderBoards(p.querySelector('[data-boards]'), results, state)
           renderChannels(p.querySelector('[data-channels]'), state.channelStatus)
 
           var note = p.querySelector('[data-savednote]')
@@ -895,6 +1064,9 @@ window.__ModuleLoader__.load({
         state.cancelled = true
         var panel = document.getElementById(PANEL_ID)
         if (panel) panel.remove()
+        if (state.tip) state.tip.remove()
+        var tipEl = document.querySelector('.ofmc-tip')
+        if (tipEl) tipEl.remove()
         var b = document.getElementById(BTN_ID)
         if (b) b.remove()
         var s = document.getElementById(STYLE_ID)
