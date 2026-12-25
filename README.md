@@ -54,6 +54,7 @@
 
 ## 更新记录
 
+- **0.6.0**（2026-12-25）：适配 dsh-our-free-model 3.x 与 DSH 0.3.0（当前版本）——①宿主半 `ctx.inject` 改为 `['webServer','connection','connection.authentication']`，修掉 0.3.0 Cordis 收紧导致的 `503 admission unavailable`（`/channel-models`、`/channel-probe` 恢复可用）；②模型筛选改为按 `route==='our-free-model'` 取全部可测条目：免费车道 + kilo + 账号渠道（qoder/qodercn/trae/loomy/minimax/minimaxintl/gemini），跳过 combo 与任何隐藏标记；③`/bench` 带上条目的 `effortDefault`（账号渠道模型对 effort 校验严格）；④渠道包清单过滤掉已由 `/bench` 覆盖的渠道和 DSH 原生 provider（deepseek-official/deepseek-account/local-qwen/tabbit），不再重复/误测；⑤3.x 的 `availability` 全是 `unknown`，排序退化为按名称，检测结果以真实调用为准。
 - **0.5.5**（2026-12-20）：修复「点模型行切换会话模型没反应」（当前版本）——①`selectModel` 成功实际返回 `{selected:{...}}` 而非 `{ok:true}`，原来误判为失败；②`dsh.sessions.current` 这个 localStorage key 在当前 DSH 里不存在，改为多 key 探测 + 回退 `remote.session.list({})` 取最近会话；③切换失败时把诊断（remote 有无、会话来源）显示到状态行。
 - **0.5.4**（2026-12-19）：鼠标悬停榜单里的模型行，在**面板左侧**弹出完整信息卡（名称、ID、渠道、状态、HTTP、响应、能力、上下文/输出、分数、失败原因），不遮挡面板；左侧空间不够时自动放右侧。信息卡挂在 body 上，跟随行垂直对齐；移开消失。
 - **0.5.3**（2026-12-19）：面板高度固定（`height:min(76vh,720px)`），改成 flex 纵向布局：标题/阶段/汇总固定在头部，三个按钮固定在底部，中间「榜单+渠道状态+日志」包进 `.ofmc-scroll` 独立上下滚动；收起时高度自动。排名再多也不撑高面板，底部按钮始终可见可点。
