@@ -2,6 +2,8 @@
 
 免费模型可用性检测插件（DeepSeek Harness / DSH）。
 
+> **English** — A free-model availability checker for DeepSeek Harness (DSH). Instead of trusting a model list, it real-calls every free and channel model once, records the actual status code and failure reason, ranks the usable ones (overall / vision / text), and lets you switch the current session to a model with one click. Results are cached locally, so you can review the last ranking without re-testing.
+
 ## 预览
 
 ![免费模型可用性检测面板](docs/preview.png)
